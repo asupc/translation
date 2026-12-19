@@ -96,7 +96,7 @@ public sealed class TranslationCore : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var stopwatch = Stopwatch.StartNew();
-                var translated = Translate(engine, text);
+                var translated = TranslateWithSegmentation(engine, text, language);
                 stopwatch.Stop();
                 return (translated, stopwatch.Elapsed.TotalMilliseconds);
             }
@@ -139,10 +139,33 @@ public sealed class TranslationCore : IDisposable
         return engine;
     }
 
+    private static string TranslateWithSegmentation(
+        IntPtr engine,
+        string text,
+        DetectedLanguage language)
+    {
+        var plan = TranslationTextProcessor.Prepare(text);
+        if (plan.Segments.Count == 0)
+        {
+            return text;
+        }
+
+        var batchedInput = string.Join('\n', plan.Segments);
+        var batchedOutput = Translate(engine, batchedInput);
+        var translatedSegments = batchedOutput.Split('\n');
+        if (translatedSegments.Length != plan.Segments.Count)
+        {
+            throw new InvalidOperationException(
+                $"翻译分段数量不匹配：输入 {plan.Segments.Count} 段，输出 {translatedSegments.Length} 段。");
+        }
+
+        return TranslationTextProcessor.Assemble(plan, translatedSegments, language);
+    }
+
     private static string Translate(IntPtr engine, string text)
     {
         var error = new byte[2048];
-        var pointer = translation_engine_translate(engine, text, 2, 256, error, error.Length);
+        var pointer = translation_engine_translate(engine, text, 4, 512, error, error.Length);
         if (pointer == IntPtr.Zero)
         {
             throw new InvalidOperationException(ReadError(error));
