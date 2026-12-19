@@ -1,5 +1,6 @@
 ﻿#include "translation_core.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include <ctranslate2/models/sequence_to_sequence.h>
 #include <ctranslate2/translator.h>
 #include <sentencepiece_processor.h>
 
@@ -19,8 +21,11 @@
 
 namespace {
 
-// 每个 batch 最多容纳的行数：限制大段粘贴文本的峰值内存。
+// 每个 batch 最多容纳的行/块数：限制大段粘贴文本的峰值内存。
 constexpr size_t kMaxBatchLines = 64;
+// 单块源 token 上限：OPUS-MT 位置编码上限为 512，留足前缀与 </s> 余量。
+constexpr size_t kDefaultMaxPositions = 512;
+constexpr size_t kMaxContentTokens = 384;
 
 }  // namespace
 
@@ -28,6 +33,8 @@ struct TranslationEngine {
   std::unique_ptr<sentencepiece::SentencePieceProcessor> source;
   std::unique_ptr<sentencepiece::SentencePieceProcessor> target;
   std::unique_ptr<ctranslate2::Translator> translator;
+  std::string source_prefix_token;
+  size_t max_positions = kDefaultMaxPositions;
   // CTranslate2 的 Translator 可并发调用，但 SentencePieceProcessor 的
   // Encode/Decode 并发安全未在本项目固定版本中验证；串行化单引擎调用。
   std::mutex mutex;
@@ -57,6 +64,142 @@ std::string join_path(const std::string& directory, const char* file) {
 
 std::string take_error_message(const char* prefix, const std::exception& error) {
   return std::string(prefix) + ": " + error.what();
+}
+
+struct ModelCapabilities {
+  std::string source_prefix_token;
+  size_t max_positions = kDefaultMaxPositions;
+};
+
+// opus-mt-en-zh 等多目标中文变体模型需要 >>cmn_Hans<< 指定简体中文输出；
+// 从已加载的源词表自动探测，无需在 C ABI 上增加语言开关。
+ModelCapabilities inspect_model(ctranslate2::Translator& translator) {
+  return translator
+      .post<ModelCapabilities>(
+          [](const ctranslate2::models::SequenceToSequenceReplica& replica) {
+            ModelCapabilities caps;
+            const auto& model = replica.model();
+            if (const auto* seq2seq =
+                    dynamic_cast<const ctranslate2::models::SequenceToSequenceModel*>(
+                        model.get())) {
+              if (seq2seq->get_source_vocabulary().contains(">>cmn_Hans<<")) {
+                caps.source_prefix_token = ">>cmn_Hans<<";
+              }
+            }
+            if (const auto* encodings =
+                    model->get_variable_if_exists("encoder/position_encodings/encodings")) {
+              if (encodings->rank() >= 1 && encodings->dim(0) > 2) {
+                caps.max_positions = static_cast<size_t>(encodings->dim(0));
+              }
+            }
+            return caps;
+          })
+      .get();
+}
+
+bool starts_with_spm_space(const std::string& token) {
+  // U+2581 '▁' in UTF-8: E2 96 81
+  return token.size() >= 3 &&
+         static_cast<unsigned char>(token[0]) == 0xE2 &&
+         static_cast<unsigned char>(token[1]) == 0x96 &&
+         static_cast<unsigned char>(token[2]) == 0x81;
+}
+
+bool ends_with(const std::string& text, const char* suffix) {
+  const size_t suffix_len = std::strlen(suffix);
+  return text.size() >= suffix_len &&
+         text.compare(text.size() - suffix_len, suffix_len, suffix) == 0;
+}
+
+bool is_boundary_punctuation(const std::string& token) {
+  static constexpr const char* kPunct[] = {
+      ".", ",", ";", "!", "?", ":",
+      "\xE3\x80\x82",  // 。
+      "\xEF\xBC\x8C",  // ，
+      "\xEF\xBC\x9B",  // ；
+      "\xEF\xBC\x81",  // ！
+      "\xEF\xBC\x9F",  // ？
+      "\xEF\xBC\x9A",  // ：
+      "\xE3\x80\x81",  // 、
+  };
+  for (const char* p : kPunct) {
+    if (ends_with(token, p)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<std::vector<std::string>> split_token_chunks(
+    const std::vector<std::string>& tokens,
+    size_t max_tokens) {
+  std::vector<std::vector<std::string>> chunks;
+  if (tokens.empty()) {
+    return chunks;
+  }
+  if (tokens.size() <= max_tokens) {
+    chunks.push_back(tokens);
+    return chunks;
+  }
+
+  size_t start = 0;
+  while (start < tokens.size()) {
+    const size_t remaining = tokens.size() - start;
+    if (remaining <= max_tokens) {
+      chunks.emplace_back(tokens.begin() + start, tokens.end());
+      break;
+    }
+
+    const size_t hard_end = start + max_tokens;
+    const size_t min_end = start + std::max<size_t>(1, max_tokens / 2);
+    size_t split_at = hard_end;
+
+    for (size_t pos = hard_end; pos > min_end; --pos) {
+      if (is_boundary_punctuation(tokens[pos - 1])) {
+        split_at = pos;
+        break;
+      }
+    }
+
+    if (split_at == hard_end) {
+      for (size_t pos = hard_end; pos > min_end; --pos) {
+        if (starts_with_spm_space(tokens[pos])) {
+          split_at = pos;
+          break;
+        }
+      }
+    }
+
+    chunks.emplace_back(tokens.begin() + start, tokens.begin() + split_at);
+    start = split_at;
+  }
+  return chunks;
+}
+
+void sanitize_single_line(std::string& text) {
+  for (char& c : text) {
+    if (c == '\r' || c == '\n') {
+      c = ' ';
+    }
+  }
+}
+
+bool is_ascii_byte(char c) {
+  return static_cast<unsigned char>(c) < 0x80;
+}
+
+void append_chunk_translation(std::string& target, const std::string& chunk) {
+  if (chunk.empty()) {
+    return;
+  }
+  if (!target.empty()) {
+    const char prev = target.back();
+    const char next = chunk.front();
+    if (is_ascii_byte(prev) && is_ascii_byte(next) && prev != ' ' && next != ' ') {
+      target += ' ';
+    }
+  }
+  target += chunk;
 }
 
 // 按换行符（\r\n 或 \n）拆分为多行，保留空行占位；newline 返回重组译文
@@ -134,6 +277,10 @@ TranslationEngine* TRANSLATION_CORE_CALL translation_engine_create(
         /*tensor_parallel=*/false,
         config);
 
+    const auto caps = inspect_model(*engine->translator);
+    engine->source_prefix_token = caps.source_prefix_token;
+    engine->max_positions = caps.max_positions;
+
     return engine.release();
   } catch (const std::exception& error) {
     set_error(error_message, error_message_size,
@@ -169,9 +316,18 @@ char* TRANSLATION_CORE_CALL translation_engine_translate(
     std::vector<std::string> translated(lines.size());
 
     ctranslate2::TranslationOptions options;
-    options.beam_size = static_cast<size_t>(beam_size > 0 ? beam_size : 2);
+    options.beam_size = static_cast<size_t>(beam_size > 0 ? beam_size : 4);
+    options.max_input_length = engine->max_positions;
     options.max_decoding_length =
-        static_cast<size_t>(max_decoding_length > 0 ? max_decoding_length : 256);
+        max_decoding_length > 0
+            ? std::min(static_cast<size_t>(max_decoding_length), engine->max_positions)
+            : engine->max_positions;
+    options.repetition_penalty = 1.1f;
+    options.no_repeat_ngram_size = 3;
+
+    const size_t max_content_tokens = std::min(
+        kMaxContentTokens,
+        engine->max_positions > 2 ? engine->max_positions - 2 : kMaxContentTokens);
 
     std::vector<std::vector<std::string>> pending;
     std::vector<size_t> pending_lines;
@@ -197,9 +353,12 @@ char* TRANSLATION_CORE_CALL translation_engine_translate(
           }
         }
 
-        if (!engine->target->Decode(target_tokens, &translated[pending_lines[i]]).ok()) {
+        std::string decoded;
+        if (!engine->target->Decode(target_tokens, &decoded).ok()) {
           throw std::runtime_error("target detokenization failed");
         }
+        sanitize_single_line(decoded);
+        append_chunk_translation(translated[pending_lines[i]], decoded);
       }
 
       pending.clear();
@@ -215,12 +374,22 @@ char* TRANSLATION_CORE_CALL translation_engine_translate(
       if (!engine->source->Encode(lines[i], &source_tokens).ok()) {
         throw std::runtime_error("source tokenization failed");
       }
-      source_tokens.push_back("</s>");
-      pending.push_back(std::move(source_tokens));
-      pending_lines.push_back(i);
+      if (source_tokens.empty()) {
+        continue;
+      }
 
-      if (pending.size() >= kMaxBatchLines) {
-        flush();
+      auto chunks = split_token_chunks(source_tokens, max_content_tokens);
+      for (auto& chunk : chunks) {
+        if (!engine->source_prefix_token.empty()) {
+          chunk.insert(chunk.begin(), engine->source_prefix_token);
+        }
+        chunk.push_back("</s>");
+        pending.push_back(std::move(chunk));
+        pending_lines.push_back(i);
+
+        if (pending.size() >= kMaxBatchLines) {
+          flush();
+        }
       }
     }
     flush();
